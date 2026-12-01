@@ -3,6 +3,7 @@ package io.github.serhiip.sbt.openapi
 import io.circe.syntax.*
 
 import java.security.MessageDigest
+import scala.util.matching.Regex
 
 object Generator {
   final case class Generated(files: ScalaEmitter.GeneratedFiles, definitionNames: Set[String])
@@ -11,8 +12,9 @@ object Generator {
     for {
       parsed <- SpecLoader.parse(text, fileName).left.map(List(_))
       valid  <- SpecLoader.validate(parsed).left.map(List(_))
+      pruned <- PathSelection.prune(valid, spec.pathFilter, spec.typeOverrides.keySet)
       model  <- SchemaModel.analyze(
-                  valid.noSpaces,
+                  pruned.noSpaces,
                   spec.typeOverrides,
                   spec.exampleExclusions,
                   spec.options.discriminatorTagHints,
@@ -52,11 +54,18 @@ object Generator {
       sourceLabel,
       spec.typeOverrides.toSeq.sorted.map((key, value) => s"$key=$value").mkString("\n"),
       spec.exampleExclusions.toSeq.sorted.mkString("\n"),
+      pathFilterKey(spec.pathFilter),
       spec.options.toString,
       SchemaModel.GeneratorVersion,
       fingerprint
     ).mkString("\n")
     sha256(sha256(raw) + sha256(settings))
+  }
+
+  private def pathFilterKey(filter: PathFilter): String = {
+    def line(kind: String, regex: Regex): String =
+      s"$kind=${regex.pattern.pattern}:${regex.pattern.flags}"
+    (filter.include.map(line("include", _)) ++ filter.exclude.map(line("exclude", _))).mkString("\n")
   }
 
   def sha256(text: String): String = {

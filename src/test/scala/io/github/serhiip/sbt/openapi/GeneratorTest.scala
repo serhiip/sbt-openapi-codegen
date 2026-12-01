@@ -344,6 +344,105 @@ class GeneratorTest extends munit.FunSuite {
     }
   }
 
+  test("an include filter keeps the selected path and its transitive schemas") {
+    val generated = requireGenerated(
+      pathsGenerated(catalogSpec, PathFilter(include = List("/pets".r))),
+      kept = Set("Pet", "Tag"),
+      dropped = Set("Toy", "Order")
+    )
+    val source = generated.files.main.values.mkString("\n")
+    assert(source.contains("case class Pet"))
+    assert(source.contains("case class Tag"))
+    assert(!generated.files.main.keys.exists(_.endsWith("/Toy.scala")))
+    assert(!generated.files.main.keys.exists(_.endsWith("/Order.scala")))
+  }
+
+  test("an excluded path drops its schemas unless a selected path needs them") {
+    requireGenerated(
+      pathsGenerated(sharedSpec, PathFilter(include = List("/pets".r, "/orders".r), exclude = List("/orders".r))),
+      kept = Set("Pet", "Tag"),
+      dropped = Set("Order")
+    )
+  }
+
+  test("refs through parameters, request bodies and responses are followed") {
+    requireGenerated(
+      pathsGenerated(componentRefSpec, PathFilter(include = List("/pets".r))),
+      kept = Set("Limit", "Pet", "Status"),
+      dropped = Set("Unused")
+    )
+  }
+
+  test("oneOf variants and discriminator mappings are kept") {
+    requireGenerated(
+      pathsGenerated(animalSpec, PathFilter(include = List("/animals".r))),
+      kept = Set("Animal", "Cat", "Dog"),
+      dropped = Set("Unused")
+    )
+  }
+
+  test("a type override does not pull in the schema's dependencies") {
+    val generated = requireGenerated(
+      pathsGenerated(overrideSpec, PathFilter(include = List("/pets".r)), Map("Pet" -> "demo.ExternalPet")),
+      kept = Set("Pet"),
+      dropped = Set("Detail", "Unused")
+    )
+    assert(generated.files.main.values.mkString("\n").contains("demo.ExternalPet"))
+  }
+
+  test("an include pattern that matches no path fails") {
+    val result = pathsGenerated(catalogSpec, PathFilter(include = List("/missing".r)))
+    assertEquals(result.left.map(_.mkString("\n")).fold(identity, _ => ""), "include pattern '/missing' matches no path")
+  }
+
+  test("a filter that selects no paths fails") {
+    val result = pathsGenerated(catalogSpec, PathFilter(exclude = List(".*".r)))
+    assertEquals(result.left.map(_.mkString("\n")).fold(identity, _ => ""), "path filter selects no paths")
+  }
+
+  test("a selection that reaches no schemas fails") {
+    val result = pathsGenerated(inlineSpec, PathFilter(include = List("/health".r)))
+    assertEquals(result.left.map(_.mkString("\n")).fold(identity, _ => ""), "path filter selects no schemas")
+  }
+
+  test("stampKey tracks the path filter pattern and flags") {
+    val raw = text("petstore.json")
+    val base = spec("Petstore")
+    val include = base.copy(pathFilter = PathFilter(include = List("/pets".r)))
+    val again = base.copy(pathFilter = PathFilter(include = List(new scala.util.matching.Regex("/pets"))))
+    val plain = Generator.stampKey(raw, base, "petstore.json", "fp")
+    val filtered = Generator.stampKey(raw, include, "petstore.json", "fp")
+    assert(plain != filtered)
+    assertEquals(filtered, Generator.stampKey(raw, again, "petstore.json", "fp"))
+  }
+
+  test("cyclic record references generate both schemas") {
+    val generated = requireGenerated(
+      pathsGenerated(recordCycleSpec, PathFilter(include = List("/nodes".r))),
+      kept = Set("Node", "Edge"),
+      dropped = Set.empty
+    )
+    val source = generated.files.main.values.mkString("\n")
+    assert(source.contains("next: Option[Node]"))
+    assert(source.contains("edge: Option[_root_.demo.edge.Edge]"))
+    assert(source.contains("node: Option[_root_.demo.node.Node]"))
+    assertParses(generated.files)
+  }
+
+  test("a cyclic type alias is reported") {
+    assertCycle(aliasCycleSpec, "cyclic type alias")
+  }
+
+  test("a cyclic sealed hierarchy is reported") {
+    val message = assertCycle(sealedCycleSpec, "cyclic sealed hierarchy")
+    assert(message.contains("SumA"))
+    assert(message.contains("SumB"))
+  }
+
+  test("a cyclic allOf is reported") {
+    assertCycle(allOfCycleSpec, "cyclic allOf via")
+  }
+
   test("specs in different packages may reuse a name") {
     val message = Generator.collisions(
       List(
@@ -353,6 +452,58 @@ class GeneratorTest extends munit.FunSuite {
     )
     assertEquals(message, Nil)
   }
+
+  private def assertCycle(text: String, reason: String): String = {
+    val openApi = OpenApiSpec(
+      "Cycles",
+      OpenApiSource.FromFile(new java.io.File("cycles.json")),
+      "demo",
+      options = GeneratorOptions(generateExampleTests = false)
+    )
+    Generator.generate(text, "cycles.json", openApi, "cycles.json", "test") match {
+      case Left(errors) =>
+        val message = errors.mkString("\n")
+        assert(message.contains(reason))
+        message
+      case Right(_) => fail(s"expected $reason")
+    }
+  }
+
+  private def pathsGenerated(
+      text: String,
+      filter: PathFilter,
+      overrides: Map[String, String] = Map.empty
+  ): Either[List[String], Generator.Generated] = {
+    val openApi = OpenApiSpec(
+      "Paths",
+      OpenApiSource.FromFile(new java.io.File("paths.json")),
+      "demo",
+      typeOverrides = overrides,
+      options = GeneratorOptions(generateExampleTests = false),
+      pathFilter = filter
+    )
+    Generator.generate(text, "paths.json", openApi, "paths.json", "test")
+  }
+
+  private def requireGenerated(
+      result: Either[List[String], Generator.Generated],
+      kept: Set[String],
+      dropped: Set[String]
+  ): Generator.Generated =
+    result match {
+      case Left(errors) => fail(errors.mkString("\n"))
+      case Right(generated) =>
+        assertEquals(generated.definitionNames, kept)
+        val source = generated.files.main.values.mkString("\n")
+        dropped.foreach { name =>
+          assert(!generated.files.main.keys.exists(_.endsWith(s"/$name.scala")))
+          assert(!source.contains(s"class $name"))
+          assert(!source.contains(s"trait $name"))
+          assert(!source.contains(s"enum $name"))
+          assert(!source.contains(s"type $name"))
+        }
+        generated
+    }
 
   private def emit(text: String, options: GeneratorOptions): ScalaEmitter.GeneratedFiles = {
     val openApi = OpenApiSpec(
@@ -402,6 +553,193 @@ class GeneratorTest extends munit.FunSuite {
       |          "status": { "type": "string", "enum": ["say \"hi\"", "a\\b", "line\n", "u\u0001"] }
       |        }
       |      }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val catalogSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Catalog", "version": "1" },
+      |  "paths": {
+      |    "/pets": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } } } } },
+      |    "/pet": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Toy" } } } } } } },
+      |    "/orders": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } } } } }
+      |  },
+      |  "components": {
+      |    "schemas": {
+      |      "Pet": { "type": "object", "properties": { "tag": { "$ref": "#/components/schemas/Tag" } } },
+      |      "Tag": { "type": "object", "properties": { "pet": { "$ref": "#/components/schemas/Pet" } } },
+      |      "Toy": { "type": "object", "properties": { "name": { "type": "string" } } },
+      |      "Order": { "type": "object", "properties": { "id": { "type": "string" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val sharedSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Shared", "version": "1" },
+      |  "paths": {
+      |    "/pets": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } } } } },
+      |    "/orders": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } } } } }
+      |  },
+      |  "components": {
+      |    "schemas": {
+      |      "Pet": { "type": "object", "properties": { "tag": { "$ref": "#/components/schemas/Tag" } } },
+      |      "Tag": { "type": "object", "properties": { "name": { "type": "string" } } },
+      |      "Order": { "type": "object", "properties": { "tag": { "$ref": "#/components/schemas/Tag" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val componentRefSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Refs", "version": "1" },
+      |  "paths": {
+      |    "/pets": {
+      |      "parameters": [{ "$ref": "#/components/parameters/Limit" }],
+      |      "get": {
+      |        "requestBody": { "$ref": "#/components/requestBodies/PetBody" },
+      |        "responses": { "200": { "$ref": "#/components/responses/PetResponse" } }
+      |      }
+      |    }
+      |  },
+      |  "components": {
+      |    "parameters": {
+      |      "Limit": { "name": "limit", "in": "query", "schema": { "$ref": "#/components/schemas/Limit" } }
+      |    },
+      |    "requestBodies": {
+      |      "PetBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } }
+      |    },
+      |    "responses": {
+      |      "PetResponse": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } }
+      |    },
+      |    "schemas": {
+      |      "Limit": { "type": "integer" },
+      |      "Pet": { "type": "object", "properties": { "name": { "type": "string" } } },
+      |      "Status": { "type": "string", "enum": ["ok", "err"] },
+      |      "Unused": { "type": "object", "properties": { "name": { "type": "string" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val animalSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Animals", "version": "1" },
+      |  "paths": {
+      |    "/animals": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Animal" } } } } } } }
+      |  },
+      |  "components": {
+      |    "schemas": {
+      |      "Animal": {
+      |        "oneOf": [{ "$ref": "#/components/schemas/Cat" }],
+      |        "discriminator": { "propertyName": "kind", "mapping": { "cat": "#/components/schemas/Cat", "dog": "Dog" } }
+      |      },
+      |      "Cat": { "type": "object", "properties": { "name": { "type": "string" } } },
+      |      "Dog": { "type": "object", "properties": { "name": { "type": "string" } } },
+      |      "Unused": { "type": "object", "properties": { "name": { "type": "string" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val overrideSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Override", "version": "1" },
+      |  "paths": {
+      |    "/pets": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } } } } }
+      |  },
+      |  "components": {
+      |    "schemas": {
+      |      "Pet": { "type": "object", "properties": { "detail": { "$ref": "#/components/schemas/Detail" } } },
+      |      "Detail": { "type": "object", "properties": { "name": { "type": "string" } } },
+      |      "Unused": { "type": "object", "properties": { "name": { "type": "string" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val inlineSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Inline", "version": "1" },
+      |  "paths": {
+      |    "/health": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "string" } } } } } } }
+      |  },
+      |  "components": {
+      |    "schemas": {
+      |      "Unused": { "type": "object", "properties": { "name": { "type": "string" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val recordCycleSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Records", "version": "1" },
+      |  "paths": {
+      |    "/nodes": { "get": { "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Node" } } } } } } }
+      |  },
+      |  "components": {
+      |    "schemas": {
+      |      "Node": {
+      |        "type": "object",
+      |        "properties": {
+      |          "next": { "$ref": "#/components/schemas/Node" },
+      |          "edge": { "$ref": "#/components/schemas/Edge" }
+      |        }
+      |      },
+      |      "Edge": { "type": "object", "properties": { "node": { "$ref": "#/components/schemas/Node" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val aliasCycleSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Aliases", "version": "1" },
+      |  "components": {
+      |    "schemas": {
+      |      "AliasA": { "$ref": "#/components/schemas/AliasB" },
+      |      "AliasB": { "$ref": "#/components/schemas/AliasA" }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val sealedCycleSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "Sums", "version": "1" },
+      |  "components": {
+      |    "schemas": {
+      |      "SumA": {
+      |        "oneOf": [
+      |          { "$ref": "#/components/schemas/LeafA" },
+      |          { "$ref": "#/components/schemas/SumB" }
+      |        ]
+      |      },
+      |      "SumB": {
+      |        "oneOf": [
+      |          { "$ref": "#/components/schemas/LeafB" },
+      |          { "$ref": "#/components/schemas/SumA" }
+      |        ]
+      |      },
+      |      "LeafA": { "type": "object", "properties": { "name": { "type": "string" } } },
+      |      "LeafB": { "type": "object", "properties": { "name": { "type": "string" } } }
+      |    }
+      |  }
+      |}""".stripMargin
+
+  private val allOfCycleSpec: String =
+    """{
+      |  "openapi": "3.1.0",
+      |  "info": { "title": "AllOf", "version": "1" },
+      |  "components": {
+      |    "schemas": {
+      |      "AllA": { "allOf": [{ "$ref": "#/components/schemas/AllB" }] },
+      |      "AllB": { "allOf": [{ "$ref": "#/components/schemas/AllA" }] }
       |    }
       |  }
       |}""".stripMargin

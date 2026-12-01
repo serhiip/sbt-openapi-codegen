@@ -2,6 +2,7 @@ package io.github.serhiip.sbt.openapi
 
 import java.io.File
 import scala.concurrent.duration.*
+import scala.util.matching.Regex
 
 enum OpenApiSource:
   case FromFile(file: File)
@@ -10,6 +11,9 @@ enum OpenApiSource:
 enum FieldNaming:
   case AsInSpec
   case CamelCase
+
+final case class PathFilter(include: List[Regex] = Nil, exclude: List[Regex] = Nil):
+  def isEmpty: Boolean = include.isEmpty && exclude.isEmpty
 
 final case class GeneratorOptions(
     definitionsPerFile: Int = 40,
@@ -26,5 +30,6 @@ final case class OpenApiSpec(
     packageName: String,
     typeOverrides: Map[String, String] = Map.empty,
     exampleExclusions: Set[String] = Set.empty,
-    options: GeneratorOptions = GeneratorOptions()
+    options: GeneratorOptions = GeneratorOptions(),
+    pathFilter: PathFilter = PathFilter()
 )

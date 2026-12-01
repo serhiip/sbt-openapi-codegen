@@ -16,7 +16,7 @@ object OpenApiCodegenPlugin extends AutoPlugin {
     val openApiGenerate    = taskKey[Seq[File]]("Generate Scala sources from the configured OpenAPI specifications")
     val openApiUpdateSpecs = taskKey[Seq[File]]("Refetch remote OpenAPI specifications and regenerate Scala sources")
 
-    export _root_.io.github.serhiip.sbt.openapi.{OpenApiSpec, OpenApiSource, GeneratorOptions, FieldNaming}
+    export _root_.io.github.serhiip.sbt.openapi.{OpenApiSpec, OpenApiSource, GeneratorOptions, FieldNaming, PathFilter}
   }
 
   import autoImport.*
@@ -29,14 +29,16 @@ object OpenApiCodegenPlugin extends AutoPlugin {
     openApiUpdateSpecs := Def.uncached {
       val log       = streams.value.log
       val cacheRoot = target.value / "openapi-cache"
-      openApiSpecs.value.foreach {
-        case spec @ OpenApiSpec(_, OpenApiSource.FromUrl(url, _), _, _, _, _) =>
-          val cache = cacheFile(cacheRoot, spec)
-          log.info(s"Fetching latest ${spec.name} spec from $url")
-          IO.createDirectory(cache.getParentFile)
-          IO.write(cache, SpecLoader.fetch(url, userAgent(spec.name)))
-          IO.delete(stampFile(cache))
-        case _                                                                => ()
+      openApiSpecs.value.foreach { spec =>
+        spec.source match {
+          case OpenApiSource.FromUrl(url, _) =>
+            val cache = cacheFile(cacheRoot, spec)
+            log.info(s"Fetching latest ${spec.name} spec from $url")
+            IO.createDirectory(cache.getParentFile)
+            IO.write(cache, SpecLoader.fetch(url, userAgent(spec.name)))
+            IO.delete(stampFile(cache))
+          case _                             => ()
+        }
       }
       openApiGenerate.value
     },
